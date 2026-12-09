@@ -1,5 +1,8 @@
 /**
- * RELATÓRIO DA PLANILHA — 14.4.1 (produção + homologação, 06/11/2026)
+ * RELATÓRIO DA PLANILHA — 14.4.2 (produção + homologação, 09/11/2026)
+ * 14.4.2: o fim da planilha é a última linha com código (SCN) na coluna A — não o getLastRow(), que conta
+ *         qualquer coisa solta em qualquer coluna (09/11: apontou a linha 19011 com a planilha na 13877 e o
+ *         relatório ficou vazio, calado). Leitura sem nenhuma ocorrência = aviso no NIT, nunca relatório vazio.
  * 14.4.1: leitura de segurança a cada 15 min (era 5); memória do script lida e gravada UMA vez por execução;
  *         tempo de cada etapa no verConsumo; fora do turno (21:30–05:30) roda a cada 5 min, se INTERVALO_NOITE = sim.
  * 14.4: LEITURA LEVE — a cada minuto pergunta ao Google se a planilha do CTA mudou (hora da última alteração).
@@ -36,6 +39,8 @@ const REL = {
   // 14.4.1 (camada 2): fora do turno o acionador passa a 5 min (só com a propriedade INTERVALO_NOITE = sim;
   // o NIT precisa da versão que lê fonte_planilha/intervaloMin, senão mostra "planilha parou" entre as execuções).
   TURNO_INI: '05:30', TURNO_FIM: '21:30', INTERVALO_FORA_MIN: 5,
+  // 14.4.2: a partir de quantas linhas seguidas sem código (coluna A) o trecho lido é tratado como linha solta
+  BURACO_MAX: 30,
 };
 
 // 14.4.1: memória do script em UMA leitura por execução (getProperties) e UMA gravação no fim (setProperties).
@@ -86,7 +91,8 @@ function _montarHoje() {
   if (erro) return { erro };
   const props = _mem();
   const D = Utilities.formatDate(new Date(), REL.TZ, 'dd/MM/yyyy');
-  const fim = org.getLastRow(), agora = Date.now();
+  const fim = _ultimaLinha(org), agora = Date.now();
+  if (fim < 2) return { erro: 'coluna A (SCN) sem nenhum código' };
   const ancora = Number(props.getProperty('ANCORA') || 0), marca = props.getProperty('ANCORA_MARCA') || '';
   let completa = !ancora || props.getProperty('VARREDURA_DIA') !== D || fim < Number(props.getProperty('VARREDURA_FIM') || 0)
     || agora - Number(props.getProperty('VARREDURA_TS') || 0) > REL.VARREDURA_MIN * 60000;
@@ -96,6 +102,20 @@ function _montarHoje() {
   if (!completa && marca && ancora >= ini && _marca(linhas[ancora - ini]) !== marca) {   // sem marca = nada aberto na última varredura
     completa = true; ini = Math.max(2, fim - REL.VARREDURA + 1);
     linhas = org.getRange(ini, 1, fim - ini + 1, 17).getDisplayValues();
+  }
+  // 14.4.2: muitas linhas seguidas sem código antes do fim = linha solta lá embaixo (ex.: uma linha inteira colada
+  // longe do fim). A planilha real não tem buraco na coluna A; ler só a linha solta daria um relatório errado e calado.
+  let vazias = 0, maior = 0;
+  for (const l of linhas) { vazias = String(l[0]).trim() ? 0 : vazias + 1; if (vazias > maior) maior = vazias; }
+  if (maior >= REL.BURACO_MAX) {
+    props.deleteProperty('VARREDURA_TS');
+    return { erro: `linha solta na ${fim} (${maior} linhas vazias antes dela na coluna A): conferir a planilha` };
+  }
+  // 14.4.2: nenhuma linha com código e início válidos no trecho lido = algo errado na planilha. Avisa (o NIT mostra
+  // a faixa e o operador cola o relatório) em vez de mandar um relatório vazio como se estivesse tudo certo.
+  if (!linhas.some(l => String(l[0]).trim() && _ord(l[6], l[7]))) {
+    props.deleteProperty('VARREDURA_TS');   // na próxima, varre de novo
+    return { erro: `nenhuma ocorrência nas linhas ${ini} a ${fim} (fim da coluna A): conferir a planilha` };
   }
   const r = montarRelatorio(linhas, D);
   r.ontem = _encerradosOntem(linhas, D);
@@ -107,6 +127,12 @@ function _montarHoje() {
     if (i === 0 && ini > 2) r.conferir.push(`há pendência anterior às últimas ${REL.VARREDURA} linhas (linha ${ini}): conferir`);
   }
   return Object.assign(r, { D, linhasLidas: linhas.length, varredura: completa });
+}
+// 14.4.2: última linha com código na coluna A (o pé da coluna para cima, como Ctrl+↑).
+function _ultimaLinha(org) {
+  const max = org.getMaxRows(), pe = org.getRange(max, 1);
+  if (String(pe.getDisplayValue()).trim()) return max;
+  return pe.getNextDataCell(SpreadsheetApp.Direction.UP).getRow();
 }
 function _marca(l) { return l ? `${String(l[0]).trim()}|${String(l[6]).trim()}|${String(l[7]).trim()}` : ''; }
 // entra no relatório do dia D: sem fim, ou com fim no dia D ou depois (mesma regra do montarRelatorio)
@@ -160,8 +186,9 @@ function _ajustarIntervalo() {
   const props = _mem(), alvo = _intervaloDesejado(Date.now()), atual = Number(props.getProperty('INTERVALO_MIN') || 1);
   // avisa o NIT ANTES de espaçar (e depois de voltar ao normal), nos dois bancos
   if (String(alvo) !== props.getProperty('INTERVALO_AVISADO')) {
-    REL.DESTINOS.forEach(base => { try { _fb(base, 'PUT', `${REL.NO}/intervaloMin`, alvo); } catch (e) { /* tenta de novo na próxima */ } });
-    props.setProperty('INTERVALO_AVISADO', String(alvo));
+    let ok = true;   // 14.4.2: só dá o aviso por dado quando os dois bancos confirmarem; senão tenta de novo na próxima
+    REL.DESTINOS.forEach(base => { try { _fb(base, 'PUT', `${REL.NO}/intervaloMin`, alvo); } catch (e) { ok = false; Logger.log('aviso do intervalo não chegou: ' + e.message); } });
+    if (ok) props.setProperty('INTERVALO_AVISADO', String(alvo));
   }
   if (alvo !== atual) { _trocarAcionador(alvo); props.setProperty('INTERVALO_MIN', String(alvo)); Logger.log(`ACIONADOR: a cada ${alvo} min`); }
 }
