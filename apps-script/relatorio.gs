@@ -1,5 +1,11 @@
 /**
- * RELATÓRIO DA PLANILHA — 14.4.2 (produção + homologação, 09/11/2026)
+ * RELATÓRIO DA PLANILHA — 14.4.3 (produção + homologação, 09/12/2026)
+ * 14.4.3: lê a planilha do CTA pela API do Google Sheets, numa chamada só (cabeçalho + trecho). A planilha do CTA
+ *         cresceu (9 abas, ~5,5 mi de células) e cada leitura pelo caminho antigo esperava o recálculo: ~10 s por
+ *         chamada, ~40 s por leitura completa, 70 min/dia. Pela API: ~0,5–0,9 s (medido em 09/12).
+ *         Se a API falhar, lê pelo caminho antigo (lento, mas funciona) e conta a falha no verConsumo.
+ *         Desligar sem mexer no código: Propriedades do script → LEITURA_API = nao.
+ *         Precisa do serviço "Google Sheets API" ligado (Serviços → +).
  * 14.4.2: o fim da planilha é a última linha com código (SCN) na coluna A — não o getLastRow(), que conta
  *         qualquer coisa solta em qualquer coluna (09/11: apontou a linha 19011 com a planilha na 13877 e o
  *         relatório ficou vazio, calado). Leitura sem nenhuma ocorrência = aviso no NIT, nunca relatório vazio.
@@ -80,28 +86,30 @@ const CABECALHO = ['SCN', 'LOCALIZAÇÃO', 'DATA_PLANTAO', 'PLANTONISTA', 'STATU
 
 function _conferirCabecalho(org) {
   if (!org) return `aba ${REL.ORIGEM_ABA} não encontrada`;
-  const cab = org.getRange(1, 1, 1, 17).getDisplayValues()[0].map(x => String(x).trim().toUpperCase());
+  return _conferirCabecalhoValores(org.getRange(1, 1, 1, 17).getDisplayValues()[0]);
+}
+function _conferirCabecalhoValores(linha) {
+  const cab = CABECALHO.map((_, i) => String((linha || [])[i] == null ? '' : linha[i]).trim().toUpperCase());
   const dif = CABECALHO.map((c, i) => cab[i] === c ? null : `${'ABCDEFGHIJKLMNOPQ'[i]}: esperado ${c}, veio ${cab[i] || '(vazio)'}`).filter(Boolean);
   return dif.length ? dif.slice(0, 3).join('; ') : null;
 }
 
 function _montarHoje() {
-  const org = SpreadsheetApp.openById(REL.ORIGEM_ID).getSheetByName(REL.ORIGEM_ABA);
-  const erro = _conferirCabecalho(org);
-  if (erro) return { erro };
   const props = _mem();
+  const fonte = _abrirFonte(props);
+  if (fonte.erro) return { erro: fonte.erro };
   const D = Utilities.formatDate(new Date(), REL.TZ, 'dd/MM/yyyy');
-  const fim = _ultimaLinha(org), agora = Date.now();
-  if (fim < 2) return { erro: 'coluna A (SCN) sem nenhum código' };
+  const fim = fonte.fim, agora = Date.now();
+  if (!(fim >= 2)) return { erro: 'coluna A (SCN) sem nenhum código' };
   const ancora = Number(props.getProperty('ANCORA') || 0), marca = props.getProperty('ANCORA_MARCA') || '';
   let completa = !ancora || props.getProperty('VARREDURA_DIA') !== D || fim < Number(props.getProperty('VARREDURA_FIM') || 0)
     || agora - Number(props.getProperty('VARREDURA_TS') || 0) > REL.VARREDURA_MIN * 60000;
   let ini = completa ? Math.max(2, fim - REL.VARREDURA + 1) : Math.max(2, Math.min(fim - REL.JANELA + 1, ancora));
-  let linhas = org.getRange(ini, 1, fim - ini + 1, 17).getDisplayValues();
+  let linhas = fonte.ler(ini, fim);
   // a linha da âncora mudou (alguém ordenou ou inseriu linhas no meio)? varre tudo agora
   if (!completa && marca && ancora >= ini && _marca(linhas[ancora - ini]) !== marca) {   // sem marca = nada aberto na última varredura
     completa = true; ini = Math.max(2, fim - REL.VARREDURA + 1);
-    linhas = org.getRange(ini, 1, fim - ini + 1, 17).getDisplayValues();
+    linhas = fonte.ler(ini, fim);
   }
   // 14.4.2: muitas linhas seguidas sem código antes do fim = linha solta lá embaixo (ex.: uma linha inteira colada
   // longe do fim). A planilha real não tem buraco na coluna A; ler só a linha solta daria um relatório errado e calado.
@@ -126,7 +134,64 @@ function _montarHoje() {
       VARREDURA_FIM: String(fim), VARREDURA_TS: String(agora) });
     if (i === 0 && ini > 2) r.conferir.push(`há pendência anterior às últimas ${REL.VARREDURA} linhas (linha ${ini}): conferir`);
   }
-  return Object.assign(r, { D, linhasLidas: linhas.length, varredura: completa });
+  return Object.assign(r, { D, linhasLidas: linhas.length, varredura: completa, via: fonte.via });
+}
+// ─── 14.4.3: de onde vêm as linhas ───
+// Cada fonte devolve { fim, ler(ini, fim), via } ou { erro } (cabeçalho mudou etc.).
+let _API_FALHA = null;
+function _abrirFonte(props) {
+  if (String(props.getProperty('LEITURA_API') || '').toLowerCase() !== 'nao') {
+    try { return _fonteApi(props); }
+    catch (e) {   // nunca calado: _anotarConsumo conta a falha e guarda o motivo (depois da virada do dia); segue pelo caminho antigo
+      _API_FALHA = Utilities.formatDate(new Date(), REL.TZ, 'dd/MM HH:mm') + ' ' + String(e && e.message || e).slice(0, 200);
+      Logger.log('API do Sheets falhou; lendo pelo caminho antigo: ' + (e && e.message || e));
+    }
+  }
+  return _fontePlanilha();
+}
+function _fontePlanilha() {
+  const org = SpreadsheetApp.openById(REL.ORIGEM_ID).getSheetByName(REL.ORIGEM_ABA);
+  const erro = _conferirCabecalho(org);
+  if (erro) return { erro };
+  const fim = _ultimaLinha(org);
+  if (fim < 2) return { fim };
+  return { fim, via: 'planilha', ler: (ini, f) => org.getRange(ini, 1, f - ini + 1, 17).getDisplayValues() };
+}
+// Uma chamada: cabeçalho (linha 1) + da linha "base" até o fim da aba. Lê a partir de um pouco antes do que
+// qualquer leitura vai pedir (VARREDURA_FIM − VARREDURA, ou a âncora), e acha o fim pela coluna A já com os dados.
+function _fonteApi(props) {
+  const vf = Number(props.getProperty('VARREDURA_FIM') || 0), anc = Number(props.getProperty('ANCORA') || 0);
+  let base = vf ? Math.max(2, Math.min(vf - REL.VARREDURA + 1, anc || Infinity)) : 2;
+  let lido = _apiLer(base);
+  const erro = _conferirCabecalhoValores(lido.cab);
+  if (erro) return { erro };
+  let fim = _fimColunaA(lido.linhas, base);
+  // a planilha encolheu (apagaram linhas) e o trecho não cobre uma varredura inteira: lê de novo de mais cedo
+  if (base > 2 && (fim < base || fim - REL.VARREDURA + 1 < base)) {
+    base = fim < base ? 2 : Math.max(2, fim - REL.VARREDURA + 1);
+    lido = _apiLer(base); fim = _fimColunaA(lido.linhas, base);
+  }
+  if (fim < 2) return { fim };
+  const L = lido.linhas;
+  return { fim, via: 'api', ler: (ini, f) => {
+    const out = [];
+    for (let r = ini; r <= f; r++) { const x = (L[r - base] || []).slice(0, 17); while (x.length < 17) x.push(''); out.push(x.map(v => v == null ? '' : String(v))); }
+    return out;
+  } };
+}
+function _apiLer(base) {
+  const aba = REL.ORIGEM_ABA, q = r => 'ranges=' + encodeURIComponent(`${aba}!${r}`);
+  const url = `https://sheets.googleapis.com/v4/spreadsheets/${REL.ORIGEM_ID}/values:batchGet?${q('A1:Q1')}&${q(`A${base}:Q`)}&valueRenderOption=FORMATTED_VALUE`;
+  const res = UrlFetchApp.fetch(url, { headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() }, muteHttpExceptions: true });
+  if (res.getResponseCode() !== 200) throw new Error(`API do Sheets HTTP ${res.getResponseCode()} ${res.getContentText().slice(0, 150)}`);
+  const vr = (JSON.parse(res.getContentText()).valueRanges) || [];
+  if (vr.length !== 2) throw new Error('API do Sheets: resposta sem os 2 trechos');
+  return { cab: ((vr[0].values || [])[0]) || [], linhas: vr[1].values || [] };
+}
+function _fimColunaA(linhas, base) {
+  let k = linhas.length - 1;
+  while (k >= 0 && !String((linhas[k] || [])[0] == null ? '' : linhas[k][0]).trim()) k--;
+  return base + k;   // k = −1 → base − 1 (nenhum código no trecho)
 }
 // 14.4.2: última linha com código na coluna A (o pé da coluna para cima, como Ctrl+↑).
 function _ultimaLinha(org) {
@@ -229,9 +294,10 @@ function _anotarConsumo(ms, tipo) {
     const dia = Utilities.formatDate(new Date(), REL.TZ, 'yyyyMMdd');
     if (props.getProperty('CONSUMO_DIA') !== dia) {
       props.setProperty('CONSUMO_DIA', dia); props.setProperty('CONSUMO_MS', '0'); props.deleteProperty('CONSUMO_AVISADO');
-      ['LEVE_N', 'LEVE_MS', 'COMPLETA_N', 'COMPLETA_MS', 'PERDAS'].forEach(k => props.setProperty('CONSUMO_' + k, '0'));
+      ['LEVE_N', 'LEVE_MS', 'COMPLETA_N', 'COMPLETA_MS', 'PERDAS', 'API_FALHAS'].forEach(k => props.setProperty('CONSUMO_' + k, '0'));
       ETAPAS.forEach(e => { props.setProperty(`ETAPA_${e}_MS`, '0'); props.setProperty(`ETAPA_${e}_N`, '0'); });
     }
+    if (_API_FALHA) { props.setProperties({ CONSUMO_API_FALHAS: String(Number(props.getProperty('CONSUMO_API_FALHAS') || 0) + 1), API_ULTIMO_ERRO: _API_FALHA }); _API_FALHA = null; }
     const total = Number(props.getProperty('CONSUMO_MS') || 0) + ms;
     props.setProperty('CONSUMO_MS', String(total));
     const t = tipo === 'leve' ? 'LEVE' : 'COMPLETA';
@@ -258,6 +324,8 @@ function verConsumo() {
   Logger.log(`  leituras leves: ${n('LEVE_N')} (média ${media(n('LEVE_MS'), n('LEVE_N'))}) · completas: ${n('COMPLETA_N')} (média ${media(n('COMPLETA_MS'), n('COMPLETA_N'))})`);
   Logger.log(`  mudanças que a hora de alteração não mostrou (achadas na leitura de segurança): ${n('PERDAS')}`);
   Logger.log(`  leitura leve: ${String(props.getProperty('LEITURA_LEVE') || 'ligada')}`);
+  const api = String(props.getProperty('LEITURA_API') || '').toLowerCase() === 'nao' ? 'desligada (LEITURA_API = nao)' : 'ligada';
+  Logger.log(`  leitura pela API do Sheets: ${api} · falhas hoje: ${n('API_FALHAS')}` + (props.getProperty('API_ULTIMO_ERRO') ? ` · última falha: ${props.getProperty('API_ULTIMO_ERRO')}` : ''));
   Logger.log('  tempo médio por etapa (quando roda): ' + ETAPAS.map(e => `${e} ${media(n2('ETAPA_' + e + '_MS'), n2('ETAPA_' + e + '_N'))}`).join(' · '));
   Logger.log(`  intervalo do acionador: ${props.getProperty('INTERVALO_MIN') || '1'} min · fora do turno a 5 min: ${String(props.getProperty('INTERVALO_NOITE') || 'nao')}`);
   if (props.getProperty('DRIVE_ERRO')) Logger.log(`  ⚠ sem a hora de alteração (lendo tudo todo minuto): ${props.getProperty('DRIVE_ERRO')}`);
