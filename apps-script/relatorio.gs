@@ -1,5 +1,7 @@
 /**
- * RELATÓRIO DA PLANILHA — 14.4 (produção + homologação, 05/11/2026)
+ * RELATÓRIO DA PLANILHA — 14.4.1 (produção + homologação, 06/11/2026)
+ * 14.4.1: leitura de segurança a cada 15 min (era 5); memória do script lida e gravada UMA vez por execução;
+ *         tempo de cada etapa no verConsumo; fora do turno (21:30–05:30) roda a cada 5 min, se INTERVALO_NOITE = sim.
  * 14.4: LEITURA LEVE — a cada minuto pergunta ao Google se a planilha do CTA mudou (hora da última alteração).
  *       Não mudou: só manda o sinal de vida (não relê). Mudou, virou o dia ou passaram 5 min: leitura completa.
  *       Desligar sem mexer no código: Configurações do projeto → Propriedades do script → LEITURA_LEVE = nao.
@@ -30,12 +32,37 @@ const REL = {
   TZ:         'America/Fortaleza',
   // 14.4: leitura completa no máximo a cada SEGURANCA_MIN minutos, mesmo sem sinal de mudança
   // (o Google pode demorar a atualizar a hora da última alteração; assim nada atrasa mais que isso).
-  SEGURANCA_MIN: 5,
+  SEGURANCA_MIN: 15,      // 14.4.1: 05/11 inteiro com 0 perdas em 342 leituras completas
+  // 14.4.1 (camada 2): fora do turno o acionador passa a 5 min (só com a propriedade INTERVALO_NOITE = sim;
+  // o NIT precisa da versão que lê fonte_planilha/intervaloMin, senão mostra "planilha parou" entre as execuções).
+  TURNO_INI: '05:30', TURNO_FIM: '21:30', INTERVALO_FORA_MIN: 5,
 };
 
+// 14.4.1: memória do script em UMA leitura por execução (getProperties) e UMA gravação no fim (setProperties).
+// Antes eram dezenas de idas por execução — boa parte do custo fixo.
+let _MEM = null;
+function _mem() {
+  if (_MEM) return _MEM;
+  const store = PropertiesService.getScriptProperties(), dados = store.getProperties() || {}, mudou = {}, apagou = {};
+  const m = {
+    getProperty: k => (k in mudou ? mudou[k] : (apagou[k] ? null : (dados[k] == null ? null : dados[k]))),
+    setProperty: (k, v) => { mudou[k] = String(v); delete apagou[k]; },
+    setProperties: o => Object.keys(o).forEach(k => m.setProperty(k, o[k])),
+    deleteProperty: k => { delete mudou[k]; apagou[k] = true; },
+    gravar: () => {
+      if (Object.keys(mudou).length) store.setProperties(mudou);
+      Object.keys(apagou).forEach(k => { if (k in dados) store.deleteProperty(k); });
+      _MEM = null;
+    },
+  };
+  return (_MEM = m);
+}
+// tempo de cada etapa nesta execução (somado por dia no verConsumo)
+let _ETAPA = {};
+function _cron(nome, fn) { const t = Date.now(); try { return fn(); } finally { _ETAPA[nome] = (_ETAPA[nome] || 0) + Date.now() - t; } }
+
 function instalarRelatorio() {
-  ScriptApp.getProjectTriggers().filter(t => t.getHandlerFunction() === 'atualizarRelatorio').forEach(t => ScriptApp.deleteTrigger(t));
-  ScriptApp.newTrigger('atualizarRelatorio').timeBased().everyMinutes(1).create();
+  _trocarAcionador(1); _mem().setProperty('INTERVALO_MIN', '1');
   atualizarRelatorio();
 }
 
@@ -57,7 +84,7 @@ function _montarHoje() {
   const org = SpreadsheetApp.openById(REL.ORIGEM_ID).getSheetByName(REL.ORIGEM_ABA);
   const erro = _conferirCabecalho(org);
   if (erro) return { erro };
-  const props = PropertiesService.getScriptProperties();
+  const props = _mem();
   const D = Utilities.formatDate(new Date(), REL.TZ, 'dd/MM/yyyy');
   const fim = org.getLastRow(), agora = Date.now();
   const ancora = Number(props.getProperty('ANCORA') || 0), marca = props.getProperty('ANCORA_MARCA') || '';
@@ -110,14 +137,39 @@ function _encerradosOntem(linhas, D) {
 }
 
 function atualizarRelatorio() {
-  const t0 = Date.now(); let tipo = 'completa';
-  try { tipo = _atualizar(); } finally { _anotarConsumo(Date.now() - t0, tipo); }
+  const t0 = Date.now(); let tipo = 'completa'; _ETAPA = {};
+  try { _cron('intervalo', _ajustarIntervalo); tipo = _atualizar(); }
+  finally {
+    _anotarConsumo(Date.now() - t0, tipo);
+    try { _mem().gravar(); } catch (e) { Logger.log('memória não gravada (a próxima execução lê tudo): ' + e.message); _MEM = null; }
+  }
+}
+
+function _trocarAcionador(min) {
+  ScriptApp.getProjectTriggers().filter(t => t.getHandlerFunction() === 'atualizarRelatorio').forEach(t => ScriptApp.deleteTrigger(t));
+  ScriptApp.newTrigger('atualizarRelatorio').timeBased().everyMinutes(min).create();
+}
+// 14.4.1 (camada 2): no turno, a cada 1 min; fora dele, a cada 5 min (só com INTERVALO_NOITE = sim).
+// O NIT recebe o intervalo (fonte_planilha/intervaloMin) e só mostra "planilha parou" depois do intervalo + 2 min.
+function _intervaloDesejado(agora) {
+  if (String(_mem().getProperty('INTERVALO_NOITE') || '').toLowerCase() !== 'sim') return 1;
+  const hm = Utilities.formatDate(new Date(agora), REL.TZ, 'HH:mm');
+  return hm >= REL.TURNO_INI && hm < REL.TURNO_FIM ? 1 : REL.INTERVALO_FORA_MIN;
+}
+function _ajustarIntervalo() {
+  const props = _mem(), alvo = _intervaloDesejado(Date.now()), atual = Number(props.getProperty('INTERVALO_MIN') || 1);
+  // avisa o NIT ANTES de espaçar (e depois de voltar ao normal), nos dois bancos
+  if (String(alvo) !== props.getProperty('INTERVALO_AVISADO')) {
+    REL.DESTINOS.forEach(base => { try { _fb(base, 'PUT', `${REL.NO}/intervaloMin`, alvo); } catch (e) { /* tenta de novo na próxima */ } });
+    props.setProperty('INTERVALO_AVISADO', String(alvo));
+  }
+  if (alvo !== atual) { _trocarAcionador(alvo); props.setProperty('INTERVALO_MIN', String(alvo)); Logger.log(`ACIONADOR: a cada ${alvo} min`); }
 }
 
 // 14.4: a planilha do CTA mudou desde a última leitura completa? (hora da última alteração no Drive)
 // Qualquer falha aqui = "mudou" (lê tudo): a economia nunca pode esconder uma mudança.
 function _horaAlteracao() {
-  const props = PropertiesService.getScriptProperties();
+  const props = _mem();
   try { const t = DriveApp.getFileById(REL.ORIGEM_ID).getLastUpdated().getTime(); if (props.getProperty('DRIVE_ERRO')) props.deleteProperty('DRIVE_ERRO'); return t; }
   catch (e) { props.setProperty('DRIVE_ERRO', String(e.message).slice(0, 200)); return null; }   // aparece no verConsumo
 }
@@ -143,19 +195,24 @@ function _sinalDeVida(bases, agora, falhas) {
 // Cota do Google (conta Gmail: ~90 min/dia de acionadores, somando todos os scripts da conta).
 // Soma o tempo deste script no dia; passou de 70 min, manda UM e-mail para o dono avisando antes de acabar.
 const CONSUMO_AVISO_MIN = 70;
+const ETAPAS = ['intervalo', 'drive', 'leitura', 'envio', 'vida'];   // o resto do tempo (iniciar o script, ler/gravar a memória) = Execuções − soma das etapas
 function _anotarConsumo(ms, tipo) {
   try {
-    const props = PropertiesService.getScriptProperties();
+    const props = _mem();
     const dia = Utilities.formatDate(new Date(), REL.TZ, 'yyyyMMdd');
     if (props.getProperty('CONSUMO_DIA') !== dia) {
       props.setProperty('CONSUMO_DIA', dia); props.setProperty('CONSUMO_MS', '0'); props.deleteProperty('CONSUMO_AVISADO');
       ['LEVE_N', 'LEVE_MS', 'COMPLETA_N', 'COMPLETA_MS', 'PERDAS'].forEach(k => props.setProperty('CONSUMO_' + k, '0'));
+      ETAPAS.forEach(e => { props.setProperty(`ETAPA_${e}_MS`, '0'); props.setProperty(`ETAPA_${e}_N`, '0'); });
     }
     const total = Number(props.getProperty('CONSUMO_MS') || 0) + ms;
     props.setProperty('CONSUMO_MS', String(total));
     const t = tipo === 'leve' ? 'LEVE' : 'COMPLETA';
     props.setProperty(`CONSUMO_${t}_N`, String(Number(props.getProperty(`CONSUMO_${t}_N`) || 0) + 1));
     props.setProperty(`CONSUMO_${t}_MS`, String(Number(props.getProperty(`CONSUMO_${t}_MS`) || 0) + ms));
+    Object.keys(_ETAPA).forEach(e => { if (ETAPAS.indexOf(e) < 0) return;
+      props.setProperty(`ETAPA_${e}_MS`, String(Number(props.getProperty(`ETAPA_${e}_MS`) || 0) + _ETAPA[e]));
+      props.setProperty(`ETAPA_${e}_N`, String(Number(props.getProperty(`ETAPA_${e}_N`) || 0) + 1)); });
     if (total > CONSUMO_AVISO_MIN * 60000 && !props.getProperty('CONSUMO_AVISADO')) {
       props.setProperty('CONSUMO_AVISADO', '1');
       MailApp.sendEmail(Session.getEffectiveUser().getEmail(), '⚠ NIT: automação da planilha perto do limite do Google',
@@ -168,29 +225,31 @@ function _anotarConsumo(ms, tipo) {
 
 /** Mostra quanto o relatório usou hoje (minutos). */
 function verConsumo() {
-  const props = PropertiesService.getScriptProperties();
-  const n = k => Number(props.getProperty('CONSUMO_' + k) || 0), media = (ms, q) => q ? (ms / q / 1000).toFixed(1) + ' s' : '-';
+  const props = _mem();
+  const n2 = k => Number(props.getProperty(k) || 0), n = k => n2('CONSUMO_' + k), media = (ms, q) => q ? (ms / q / 1000).toFixed(1) + ' s' : '-';
   Logger.log(`Hoje (${props.getProperty('CONSUMO_DIA')}): ${Math.round(n('MS') / 60000)} min`);
   Logger.log(`  leituras leves: ${n('LEVE_N')} (média ${media(n('LEVE_MS'), n('LEVE_N'))}) · completas: ${n('COMPLETA_N')} (média ${media(n('COMPLETA_MS'), n('COMPLETA_N'))})`);
   Logger.log(`  mudanças que a hora de alteração não mostrou (achadas na leitura de segurança): ${n('PERDAS')}`);
   Logger.log(`  leitura leve: ${String(props.getProperty('LEITURA_LEVE') || 'ligada')}`);
+  Logger.log('  tempo médio por etapa (quando roda): ' + ETAPAS.map(e => `${e} ${media(n2('ETAPA_' + e + '_MS'), n2('ETAPA_' + e + '_N'))}`).join(' · '));
+  Logger.log(`  intervalo do acionador: ${props.getProperty('INTERVALO_MIN') || '1'} min · fora do turno a 5 min: ${String(props.getProperty('INTERVALO_NOITE') || 'nao')}`);
   if (props.getProperty('DRIVE_ERRO')) Logger.log(`  ⚠ sem a hora de alteração (lendo tudo todo minuto): ${props.getProperty('DRIVE_ERRO')}`);
 }
 
 function _atualizar() {
-  const props = PropertiesService.getScriptProperties();
+  const props = _mem();
   const agora = Date.now(), falhas = [], vivos = [];
   const D = Utilities.formatDate(new Date(), REL.TZ, 'dd/MM/yyyy');
-  const mod = _horaAlteracao();                     // lida ANTES da leitura: o que mudar durante a leitura é pego na próxima
+  const mod = _cron('drive', _horaAlteracao);       // lida ANTES da leitura: o que mudar durante a leitura é pego na próxima
   const motivo = _motivoLeitura(props, D, agora, mod);
   if (!motivo) {                                    // 14.4: nada mudou → só o sinal de vida
-    _sinalDeVida(REL.DESTINOS, agora, falhas);
+    _cron('vida', () => _sinalDeVida(REL.DESTINOS, agora, falhas));
     if (falhas.length) throw new Error(falhas.join(' | '));
     return 'leve';
   }
-  const r = _montarHoje();
+  const r = _cron('leitura', _montarHoje);
   const assinatura = r.erro ? '' : Utilities.base64Encode(Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, r.texto + '\n#ontem\n' + JSON.stringify(r.ontem), Utilities.Charset.UTF_8));
-  REL.DESTINOS.forEach((base, i) => {
+  _cron('envio', () => REL.DESTINOS.forEach((base, i) => {
     try {
       if (r.erro) {
         // não dá sinal de vida: o NIT mostra "PLANILHA MUDOU DE FORMATO" e o operador cola o relatório
@@ -206,9 +265,9 @@ function _atualizar() {
       }
       vivos.push(base);
     } catch (e) { falhas.push(e.message); }   // um banco com problema não impede o outro
-  });
+  }));
   // sinal de vida nos bancos, em paralelo (uma ida só)
-  if (!r.erro) _sinalDeVida(vivos, agora, falhas);
+  if (!r.erro) _cron('vida', () => _sinalDeVida(vivos, agora, falhas));
   // 14.4: memória da leitura completa (base para pular as próximas) + conferência da economia
   if (!r.erro) {
     if (motivo === 'segurança' && props.getProperty('ASSINATURA_ATUAL') && props.getProperty('ASSINATURA_ATUAL') !== assinatura) {
