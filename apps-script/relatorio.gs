@@ -1,5 +1,8 @@
 /**
- * RELATÓRIO DA PLANILHA — 14.2 (produção + homologação, 31/10/2026)
+ * RELATÓRIO DA PLANILHA — 14.4 (produção + homologação, 05/11/2026)
+ * 14.4: LEITURA LEVE — a cada minuto pergunta ao Google se a planilha do CTA mudou (hora da última alteração).
+ *       Não mudou: só manda o sinal de vida (não relê). Mudou, virou o dia ou passaram 5 min: leitura completa.
+ *       Desligar sem mexer no código: Configurações do projeto → Propriedades do script → LEITURA_LEVE = nao.
  * Lê a BancoFalhas do CTA (só leitura), monta a cada minuto o mesmo texto do relatório CEMOB
  * e grava no Firebase em fonte_planilha/ (só quando muda). O NIT mostra o botão 📋 PLANILHA.
  * Sem chave: usa o acesso da sua conta Google (dona do projeto Firebase).
@@ -25,6 +28,9 @@ const REL = {
   ],
   NO:         'fonte_planilha',
   TZ:         'America/Fortaleza',
+  // 14.4: leitura completa no máximo a cada SEGURANCA_MIN minutos, mesmo sem sinal de mudança
+  // (o Google pode demorar a atualizar a hora da última alteração; assim nada atrasa mais que isso).
+  SEGURANCA_MIN: 5,
 };
 
 function instalarRelatorio() {
@@ -104,20 +110,52 @@ function _encerradosOntem(linhas, D) {
 }
 
 function atualizarRelatorio() {
-  const t0 = Date.now();
-  try { _atualizar(); } finally { _anotarConsumo(Date.now() - t0); }
+  const t0 = Date.now(); let tipo = 'completa';
+  try { tipo = _atualizar(); } finally { _anotarConsumo(Date.now() - t0, tipo); }
+}
+
+// 14.4: a planilha do CTA mudou desde a última leitura completa? (hora da última alteração no Drive)
+// Qualquer falha aqui = "mudou" (lê tudo): a economia nunca pode esconder uma mudança.
+function _horaAlteracao() {
+  const props = PropertiesService.getScriptProperties();
+  try { const t = DriveApp.getFileById(REL.ORIGEM_ID).getLastUpdated().getTime(); if (props.getProperty('DRIVE_ERRO')) props.deleteProperty('DRIVE_ERRO'); return t; }
+  catch (e) { props.setProperty('DRIVE_ERRO', String(e.message).slice(0, 200)); return null; }   // aparece no verConsumo
+}
+// Decide se dá para pular a releitura. Devolve null (pode pular) ou o motivo da leitura completa.
+function _motivoLeitura(props, D, agora, mod) {
+  if (String(props.getProperty('LEITURA_LEVE') || '').toLowerCase() === 'nao') return 'leve desligada';
+  if (mod == null) return 'sem hora de alteração';
+  if (!props.getProperty('LEITURA_TS')) return 'primeira';
+  if (props.getProperty('LEITURA_DIA') !== D) return 'virada do dia';
+  if (String(mod) !== props.getProperty('ORIGEM_MOD')) return 'planilha mudou';
+  if (REL.DESTINOS.some((_, i) => props.getProperty('ERRO_' + i))) return 'erro pendente';
+  if (REL.DESTINOS.some((_, i) => props.getProperty('ASSINATURA_' + i) !== props.getProperty('ASSINATURA_ATUAL'))) return 'envio pendente';
+  if (agora - Number(props.getProperty('LEITURA_TS')) >= REL.SEGURANCA_MIN * 60000) return 'segurança';
+  return null;
+}
+function _sinalDeVida(bases, agora, falhas) {
+  if (!bases.length) return;
+  const resp = UrlFetchApp.fetchAll(bases.map(base => ({ url: `${base}/${REL.NO}/verificadoEm.json?access_token=${encodeURIComponent(ScriptApp.getOAuthToken())}`,
+    method: 'put', contentType: 'application/json', payload: JSON.stringify(agora), muteHttpExceptions: true })));
+  resp.forEach((x, i) => { if (x.getResponseCode() !== 200) falhas.push(`verificadoEm ${bases[i]}: HTTP ${x.getResponseCode()}`); });
 }
 
 // Cota do Google (conta Gmail: ~90 min/dia de acionadores, somando todos os scripts da conta).
 // Soma o tempo deste script no dia; passou de 70 min, manda UM e-mail para o dono avisando antes de acabar.
 const CONSUMO_AVISO_MIN = 70;
-function _anotarConsumo(ms) {
+function _anotarConsumo(ms, tipo) {
   try {
     const props = PropertiesService.getScriptProperties();
     const dia = Utilities.formatDate(new Date(), REL.TZ, 'yyyyMMdd');
-    if (props.getProperty('CONSUMO_DIA') !== dia) { props.setProperty('CONSUMO_DIA', dia); props.setProperty('CONSUMO_MS', '0'); props.deleteProperty('CONSUMO_AVISADO'); }
+    if (props.getProperty('CONSUMO_DIA') !== dia) {
+      props.setProperty('CONSUMO_DIA', dia); props.setProperty('CONSUMO_MS', '0'); props.deleteProperty('CONSUMO_AVISADO');
+      ['LEVE_N', 'LEVE_MS', 'COMPLETA_N', 'COMPLETA_MS', 'PERDAS'].forEach(k => props.setProperty('CONSUMO_' + k, '0'));
+    }
     const total = Number(props.getProperty('CONSUMO_MS') || 0) + ms;
     props.setProperty('CONSUMO_MS', String(total));
+    const t = tipo === 'leve' ? 'LEVE' : 'COMPLETA';
+    props.setProperty(`CONSUMO_${t}_N`, String(Number(props.getProperty(`CONSUMO_${t}_N`) || 0) + 1));
+    props.setProperty(`CONSUMO_${t}_MS`, String(Number(props.getProperty(`CONSUMO_${t}_MS`) || 0) + ms));
     if (total > CONSUMO_AVISO_MIN * 60000 && !props.getProperty('CONSUMO_AVISADO')) {
       props.setProperty('CONSUMO_AVISADO', '1');
       MailApp.sendEmail(Session.getEffectiveUser().getEmail(), '⚠ NIT: automação da planilha perto do limite do Google',
@@ -131,13 +169,26 @@ function _anotarConsumo(ms) {
 /** Mostra quanto o relatório usou hoje (minutos). */
 function verConsumo() {
   const props = PropertiesService.getScriptProperties();
-  Logger.log(`Hoje (${props.getProperty('CONSUMO_DIA')}): ${Math.round(Number(props.getProperty('CONSUMO_MS') || 0) / 60000)} min`);
+  const n = k => Number(props.getProperty('CONSUMO_' + k) || 0), media = (ms, q) => q ? (ms / q / 1000).toFixed(1) + ' s' : '-';
+  Logger.log(`Hoje (${props.getProperty('CONSUMO_DIA')}): ${Math.round(n('MS') / 60000)} min`);
+  Logger.log(`  leituras leves: ${n('LEVE_N')} (média ${media(n('LEVE_MS'), n('LEVE_N'))}) · completas: ${n('COMPLETA_N')} (média ${media(n('COMPLETA_MS'), n('COMPLETA_N'))})`);
+  Logger.log(`  mudanças que a hora de alteração não mostrou (achadas na leitura de segurança): ${n('PERDAS')}`);
+  Logger.log(`  leitura leve: ${String(props.getProperty('LEITURA_LEVE') || 'ligada')}`);
+  if (props.getProperty('DRIVE_ERRO')) Logger.log(`  ⚠ sem a hora de alteração (lendo tudo todo minuto): ${props.getProperty('DRIVE_ERRO')}`);
 }
 
 function _atualizar() {
-  const r = _montarHoje();
   const props = PropertiesService.getScriptProperties();
   const agora = Date.now(), falhas = [], vivos = [];
+  const D = Utilities.formatDate(new Date(), REL.TZ, 'dd/MM/yyyy');
+  const mod = _horaAlteracao();                     // lida ANTES da leitura: o que mudar durante a leitura é pego na próxima
+  const motivo = _motivoLeitura(props, D, agora, mod);
+  if (!motivo) {                                    // 14.4: nada mudou → só o sinal de vida
+    _sinalDeVida(REL.DESTINOS, agora, falhas);
+    if (falhas.length) throw new Error(falhas.join(' | '));
+    return 'leve';
+  }
+  const r = _montarHoje();
   const assinatura = r.erro ? '' : Utilities.base64Encode(Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, r.texto + '\n#ontem\n' + JSON.stringify(r.ontem), Utilities.Charset.UTF_8));
   REL.DESTINOS.forEach((base, i) => {
     try {
@@ -157,13 +208,18 @@ function _atualizar() {
     } catch (e) { falhas.push(e.message); }   // um banco com problema não impede o outro
   });
   // sinal de vida nos bancos, em paralelo (uma ida só)
-  if (!r.erro && vivos.length) {
-    const resp = UrlFetchApp.fetchAll(vivos.map(base => ({ url: `${base}/${REL.NO}/verificadoEm.json?access_token=${encodeURIComponent(ScriptApp.getOAuthToken())}`,
-      method: 'put', contentType: 'application/json', payload: JSON.stringify(agora), muteHttpExceptions: true })));
-    resp.forEach((x, i) => { if (x.getResponseCode() !== 200) falhas.push(`verificadoEm ${vivos[i]}: HTTP ${x.getResponseCode()}`); });
+  if (!r.erro) _sinalDeVida(vivos, agora, falhas);
+  // 14.4: memória da leitura completa (base para pular as próximas) + conferência da economia
+  if (!r.erro) {
+    if (motivo === 'segurança' && props.getProperty('ASSINATURA_ATUAL') && props.getProperty('ASSINATURA_ATUAL') !== assinatura) {
+      props.setProperty('CONSUMO_PERDAS', String(Number(props.getProperty('CONSUMO_PERDAS') || 0) + 1));
+      Logger.log('LEITURA DE SEGURANÇA achou mudança que a hora de alteração não mostrou');
+    }
+    props.setProperties({ ASSINATURA_ATUAL: assinatura, LEITURA_TS: String(agora), LEITURA_DIA: D, ORIGEM_MOD: mod == null ? '' : String(mod) });
   }
   if (r.erro) throw new Error('PLANILHA MUDOU DE FORMATO: ' + r.erro);
   if (falhas.length) throw new Error(falhas.join(' | '));
+  return 'completa';
 }
 
 function _fb(base, metodo, caminho, dados) {
