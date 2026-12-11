@@ -11,7 +11,7 @@ const ctx = { DriveApp: { getFileById: () => ({ getLastUpdated: () => new Date(1
   ScriptApp: { getOAuthToken: () => 't' }, Logger: { log: () => {} }, MailApp: { sendEmail() {} }, Session: { getEffectiveUser: () => ({ getEmail: () => 'x' }) },
   UrlFetchApp: { fetch: (u, o) => { if (/sheets\.googleapis/.test(u)) return API(u); if (/conteudo/.test(u)) puts.push(JSON.parse(o.payload).texto); return { getResponseCode: () => 200, getContentText: () => '' }; },
     fetchAll: rs => rs.map(() => ({ getResponseCode: () => 200 })) } };
-API = require('./api-mock.js')(() => rows, API_EST); vm.createContext(ctx); vm.runInContext(fs.readFileSync('/home/claude/lab1443/relatorio.gs', 'utf8'), ctx);
+API = require('./api-mock.js')(() => rows, API_EST); vm.createContext(ctx); vm.runInContext(fs.readFileSync(process.argv[2] || __dirname + '/../relatorio.gs', 'utf8'), ctx);
 const R = []; const ck = (ok, d) => { R.push(ok); console.log(`${ok ? '✓' : '✗'} ${d}`); };
 const completo = () => ctx.montarRelatorio(rows.slice(1), hoje).texto;
 const rodar = () => { lidas = 0; const r = ctx._montarHoje(); ctx._mem().gravar(); return r; };   // 14.4.1: a memória é gravada no fim da execução
