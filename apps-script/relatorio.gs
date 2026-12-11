@@ -1,5 +1,7 @@
 /**
- * RELATÓRIO DA PLANILHA — 14.4.3 (produção + homologação, 09/12/2026)
+ * RELATÓRIO DA PLANILHA — 14.4.4 (produção + homologação, 10/12/2026)
+ * 14.4.4: fim no futuro (data digitada errada pela fonte) não vira mais pendente calado: vai normalizado, como a
+ *         fonte conta, e o NIT pergunta (NIT-18). Antes, a contagem do NIT ficava diferente da do CTA sem aviso.
  * 14.4.3: lê a planilha do CTA pela API do Google Sheets, numa chamada só (cabeçalho + trecho). A planilha do CTA
  *         cresceu (9 abas, ~5,5 mi de células) e cada leitura pelo caminho antigo esperava o recálculo: ~10 s por
  *         chamada, ~40 s por leitura completa, 70 min/dia. Pela API: ~0,5–0,9 s (medido em 09/12).
@@ -125,7 +127,7 @@ function _montarHoje() {
     props.deleteProperty('VARREDURA_TS');   // na próxima, varre de novo
     return { erro: `nenhuma ocorrência nas linhas ${ini} a ${fim} (fim da coluna A): conferir a planilha` };
   }
-  const r = montarRelatorio(linhas, D);
+  const r = montarRelatorio(linhas, D, undefined, Utilities.formatDate(new Date(), REL.TZ, 'yyyyMMddHHmm'));
   r.ontem = _encerradosOntem(linhas, D);
   if (completa) {
     const i = linhas.findIndex(l => _entraNoDia(l, D));
@@ -390,7 +392,7 @@ function _fb(base, metodo, caminho, dados) {
 // e (fim ≥ início do dia D, ou sem fim). Pendente = sem fim.
 function _ord(d, h) { const m = String(d).match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/); const t = String(h).match(/(\d{1,2})\D(\d{2})/);
   if (!m) return null; return `${m[3]}${m[2].padStart(2,'0')}${m[1].padStart(2,'0')}${t ? t[1].padStart(2,'0') + t[2] : '0000'}`; }
-function montarRelatorio(linhas, D, ate) {           // D = 'dd/mm/yyyy'; ate = 'HH:MM' (opcional: só o que já existia até essa hora)
+function montarRelatorio(linhas, D, ate, agora) {    // D = 'dd/mm/yyyy'; ate = 'HH:MM' (opcional: só o que já existia até essa hora); agora = 'yyyyMMddHHmm'
   const [dd, mm, yy] = D.split('/'); const d0 = `${yy}${mm}${dd}0000`, d1 = `${yy}${mm}${dd}2359`;
   const corte = ate ? `${yy}${mm}${dd}${ate.replace(':', '')}` : d1;
   const T = '\t', P = [], N = [], conferir = [];
@@ -401,7 +403,9 @@ function montarRelatorio(linhas, D, ate) {           // D = 'dd/mm/yyyy'; ate = 
     const temFim = String(r[9]).trim() !== '' || String(r[10]).trim() !== '';
     let fim = temFim ? _ord(r[9], r[10]) : null;
     if (temFim && (!fim || !/\d{1,2}\D\d{2}/.test(String(r[10])))) { conferir.push(`${scn} início ${r[6]} ${r[7]}: fim ilegível "${r[9]} ${r[10]}"`); continue; }
-    if (fim && fim > corte) fim = null;                // depois do corte: ainda estava pendente
+    // depois do corte: ainda estava pendente naquele dia. 14.4.4 (10/12): fim NO FUTURO (depois de agora) não é isso, é
+    // data digitada errada pela fonte (818: fim 12/12 no dia 10/12) — fica normalizado como a fonte conta e o NIT pergunta (NIT-18).
+    if (fim && fim > corte && !(agora && fim > agora)) fim = null;
     if (fim && fim < d0) continue;                     // encerrada antes do dia
     const item = { scn, end: String(r[1]).trim(), prob: String(r[4]).trim(), causa: String(r[5]).trim(),
       ini: `${String(r[6]).trim()} ${String(r[7]).trim()}`, fim: fim ? `${String(r[9]).trim()} ${String(r[10]).trim()}` : '',
